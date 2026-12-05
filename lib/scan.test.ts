@@ -396,3 +396,49 @@ test("Claude scans only the configured directories", async (t) => {
   assert.equal(direct.merged.costUsd, 2);
   await scanner.flush();
 });
+
+test("Claude fork copies count once under the original session, with 1-hour cache writes priced", async (t) => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "usage-claude-fork-test-"));
+  t.after(async () => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    await rm(home, { recursive: true, force: true });
+  });
+  t.mock.method(os, "homedir", () => home);
+  syncBuiltinESMExports();
+  t.mock.method(globalThis, "fetch", async () => Response.json({
+    "test-model": {
+      input_cost_per_token: 1,
+      output_cost_per_token: 0,
+      cache_creation_input_token_cost: 5,
+      cache_creation_input_token_cost_above_1hr: 8,
+    },
+  }));
+  const now = new Date();
+  const projects = path.join(home, ".claude", "projects", "test");
+  await mkdir(projects, { recursive: true });
+  const line = (sessionId: string, id: string, usage: object, forkedFrom?: object) => JSON.stringify({
+    type: "assistant", timestamp: now.toISOString(), sessionId, requestId: `req-${id}`, forkedFrom,
+    message: { id, model: "test-model", usage: { input_tokens: 0, output_tokens: 0, ...usage } },
+  }) + "\n";
+  const oneHour = { cache_creation_input_tokens: 10, cache_creation: { ephemeral_1h_input_tokens: 10, ephemeral_5m_input_tokens: 0 } };
+  const fiveMin = { cache_creation_input_tokens: 10, cache_creation: { ephemeral_1h_input_tokens: 0, ephemeral_5m_input_tokens: 10 } };
+  const marker = { sessionId: "gone", messageUuid: "x" };
+  await appendFile(path.join(projects, "a-fork.jsonl"),
+    line("fork", "a", oneHour, marker) + line("fork", "b", fiveMin, marker) + line("fork", "c", { input_tokens: 1 }));
+  await appendFile(path.join(projects, "b-parent.jsonl"), line("parent", "a", oneHour) + line("parent", "b", fiveMin));
+
+  const dataDir = path.join(home, "cache");
+  const window = { ...makeWindow(7, now, "UTC"), cursor: { enabled: false }, providers: ["claude" as const] };
+  const first = await readSummary(new UsageScanner({ dataDir }), window);
+  assert.equal(first.merged.costUsd, 131);
+  assert.deepEqual(first.merged.threads.map((r) => [r.sessionId, r.costUsd]), [["parent", 130], ["fork", 1]]);
+  assert.equal(first.merged.cacheCreationTokens, 20);
+
+  const scanner = new UsageScanner({ dataDir });
+  await readSummary(scanner, window);
+  await scanner.flush();
+  const cached = await readSummary(new UsageScanner({ dataDir }), window);
+  assert.equal(cached.stats.filesParsed, 0);
+  assert.deepEqual(cached.merged.threads, first.merged.threads);
+});

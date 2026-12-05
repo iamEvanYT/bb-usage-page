@@ -65,6 +65,15 @@ export function parseClaudeLine(line: string): UsageRecord | null {
       ? null
       : JSON.stringify([messageId, requestId]);
   const cost = record.costUSD;
+  const cacheCreationTokens = int(usageRecord.cache_creation_input_tokens);
+  const cacheCreation = usageRecord.cache_creation;
+  const cacheCreation1hTokens =
+    typeof cacheCreation === "object" && cacheCreation !== null
+      ? Math.min(
+          cacheCreationTokens,
+          int((cacheCreation as Record<string, unknown>).ephemeral_1h_input_tokens),
+        )
+      : 0;
 
   return {
     provider: "claude",
@@ -75,12 +84,16 @@ export function parseClaudeLine(line: string): UsageRecord | null {
     totals: {
       uncachedInputTokens: int(usageRecord.input_tokens),
       cachedInputTokens: int(usageRecord.cache_read_input_tokens),
-      cacheCreationTokens: int(usageRecord.cache_creation_input_tokens),
+      cacheCreationTokens,
       outputTokens: int(usageRecord.output_tokens),
       reasoningTokens: 0,
     },
     reportedCostUsd: nonNegativeCost(cost),
     dedupeKey,
+    ...(cacheCreation1hTokens > 0 ? { cacheCreation1hTokens } : {}),
+    ...(typeof record.forkedFrom === "object" && record.forkedFrom !== null
+      ? { forkCopy: true }
+      : {}),
   };
 }
 

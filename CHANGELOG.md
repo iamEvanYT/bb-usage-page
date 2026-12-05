@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Claude Code forks no longer count the parent's history again. Forked
+  transcripts copy earlier API calls under the new session id; those calls now
+  count once, under the session that made them.
+- Claude Code 1-hour cache writes are priced at the 1-hour rate instead of the
+  5-minute rate.
+
 ## [1.4.0] - 2026-11-23
 
 ### Added

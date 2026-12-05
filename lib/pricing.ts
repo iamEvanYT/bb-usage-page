@@ -1,10 +1,11 @@
-import type { UsageCostSource, UsageTokenTotals } from "./types";
+import type { UsageCostSource, UsageRecord, UsageTokenTotals } from "./types";
 
 export interface ModelRate {
   inputCostPerToken: number;
   outputCostPerToken: number;
   cacheReadCostPerToken: number;
   cacheCreationCostPerToken: number;
+  cacheCreation1hCostPerToken: number;
 }
 
 export type RateTable = Map<string, ModelRate>;
@@ -14,6 +15,7 @@ interface LiteLlmEntry {
   output_cost_per_token?: unknown;
   cache_read_input_token_cost?: unknown;
   cache_creation_input_token_cost?: unknown;
+  cache_creation_input_token_cost_above_1hr?: unknown;
   input_cost_per_token_priority?: unknown;
   output_cost_per_token_priority?: unknown;
   cache_read_input_token_cost_priority?: unknown;
@@ -56,15 +58,18 @@ function modelRate(
   outputCost: unknown,
   cacheReadCost: unknown,
   cacheCreationCost: unknown,
+  cacheCreation1hCost?: unknown,
 ): ModelRate | null {
   const input = nonNegativeFiniteNumber(inputCost);
   const output = nonNegativeFiniteNumber(outputCost);
   if (input === null || output === null) return null;
+  const cacheCreation = nonNegativeFiniteNumber(cacheCreationCost) ?? input;
   return {
     inputCostPerToken: input,
     outputCostPerToken: output,
     cacheReadCostPerToken: nonNegativeFiniteNumber(cacheReadCost) ?? input,
-    cacheCreationCostPerToken: nonNegativeFiniteNumber(cacheCreationCost) ?? input,
+    cacheCreationCostPerToken: cacheCreation,
+    cacheCreation1hCostPerToken: nonNegativeFiniteNumber(cacheCreation1hCost) ?? cacheCreation,
   };
 }
 
@@ -83,6 +88,7 @@ export function parseRateTable(document: unknown): RateTable {
       entry.output_cost_per_token,
       entry.cache_read_input_token_cost,
       entry.cache_creation_input_token_cost,
+      entry.cache_creation_input_token_cost_above_1hr,
     );
     if (!standard) continue;
     entries.push({ name: normalizedName, rate: standard });
@@ -111,7 +117,8 @@ export function parseRateTable(document: unknown): RateTable {
       (existing.inputCostPerToken !== rate.inputCostPerToken ||
         existing.outputCostPerToken !== rate.outputCostPerToken ||
         existing.cacheReadCostPerToken !== rate.cacheReadCostPerToken ||
-        existing.cacheCreationCostPerToken !== rate.cacheCreationCostPerToken)
+        existing.cacheCreationCostPerToken !== rate.cacheCreationCostPerToken ||
+        existing.cacheCreation1hCostPerToken !== rate.cacheCreation1hCostPerToken)
     ) {
       aliases.set(alias, null);
     }
@@ -139,9 +146,12 @@ function validTotals(totals: UsageTokenTotals): boolean {
 
 export function priceUsage(
   table: RateTable,
-  model: string,
-  totals: UsageTokenTotals,
-  reportedCostUsd: number | null,
+  {
+    model,
+    totals,
+    reportedCostUsd,
+    cacheCreation1hTokens = 0,
+  }: Pick<UsageRecord, "model" | "totals" | "reportedCostUsd" | "cacheCreation1hTokens">,
 ): { costUsd: number; costSource: UsageCostSource } {
   if (
     reportedCostUsd !== null &&
@@ -157,7 +167,8 @@ export function priceUsage(
   const costUsd =
     totals.uncachedInputTokens * rate.inputCostPerToken +
     totals.cachedInputTokens * rate.cacheReadCostPerToken +
-    totals.cacheCreationTokens * rate.cacheCreationCostPerToken +
+    (totals.cacheCreationTokens - cacheCreation1hTokens) * rate.cacheCreationCostPerToken +
+    cacheCreation1hTokens * rate.cacheCreation1hCostPerToken +
     totals.outputTokens * rate.outputCostPerToken;
   if (!Number.isFinite(costUsd) || costUsd < 0) {
     return { costUsd: 0, costSource: "unpriced" };

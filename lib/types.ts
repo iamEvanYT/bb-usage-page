@@ -28,6 +28,10 @@ export interface UsageRecord {
   totals: UsageTokenTotals;
   reportedCostUsd: number | null;
   dedupeKey: string | null;
+  /** Part of `totals.cacheCreationTokens` written to the 1-hour cache. */
+  cacheCreation1hTokens?: number;
+  /** A Claude Code line copied into a forked session's transcript. */
+  forkCopy?: boolean;
 }
 
 export interface UsageBucket {

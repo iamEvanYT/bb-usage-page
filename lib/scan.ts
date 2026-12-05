@@ -279,17 +279,27 @@ function dedupeWithinFile(records: readonly UsageRecord[]): UsageRecord[] {
 }
 
 function dedupeAcrossFiles(records: readonly UsageRecord[]): UsageRecord[] {
-  const seen = new Set<string>();
+  const seen = new Map<string, number>();
   const out: UsageRecord[] = [];
   for (const record of records) {
     if (record.dedupeKey === null) {
       out.push(record);
       continue;
     }
-    const key = `${record.provider}\0${record.sessionId}\0${record.dedupeKey}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push(record);
+    // Claude Code forks copy the parent's lines under the fork's sessionId, and
+    // message/request ids are globally unique, so dedupe across sessions and
+    // keep the original copy.
+    const key =
+      record.provider === "claude"
+        ? `claude\0${record.dedupeKey}`
+        : `${record.provider}\0${record.sessionId}\0${record.dedupeKey}`;
+    const existing = seen.get(key);
+    if (existing === undefined) {
+      seen.set(key, out.length);
+      out.push(record);
+    } else if (out[existing].forkCopy && !record.forkCopy) {
+      out[existing] = record;
+    }
   }
   return out;
 }
@@ -1177,7 +1187,7 @@ function rateTableKey(rates: RateTable): string {
   const parts = [...rates.entries()]
     .map(
       ([model, rate]) =>
-        `${model}:${rate.inputCostPerToken}:${rate.outputCostPerToken}:${rate.cacheReadCostPerToken}:${rate.cacheCreationCostPerToken}`,
+        `${model}:${rate.inputCostPerToken}:${rate.outputCostPerToken}:${rate.cacheReadCostPerToken}:${rate.cacheCreationCostPerToken}:${rate.cacheCreation1hCostPerToken}`,
     )
     .sort();
   let hash = 2166136261;
@@ -1220,12 +1230,7 @@ function aggregateBuckets(
       }
       daySessions.add(record.sessionId);
     }
-    const priced = priceUsage(
-      rates,
-      record.model,
-      record.totals,
-      record.reportedCostUsd,
-    );
+    const priced = priceUsage(rates, record);
     // A model/day can mix provider-reported, priced, and unpriced records.
     // Keep these buckets homogeneous so cost-quality shares count records
     // rather than inheriting the strongest source of a neighboring record.

@@ -18,14 +18,16 @@ import type {
  *     reject malformed Codex cache splits.
  * v6: persist workspace cwd / projectPath on each record.
  * v7: retain saved session titles.
+ * v8: Claude 1-hour cache writes and fork-copy markers.
  */
-export const USAGE_SCAN_CACHE_VERSION = 7 as const;
+export const USAGE_SCAN_CACHE_VERSION = 8 as const;
 
 /**
  * v4: homogeneous pricing-source buckets; v5: include projectPath;
- * v6: Cursor; v7: Cursor auth path; v8: OpenCode; v9: per-session buckets and titles.
+ * v6: Cursor; v7: Cursor auth path; v8: OpenCode; v9: per-session buckets and titles;
+ * v14: Claude fork dedupe and 1-hour cache-write pricing.
  */
-export const USAGE_BASE_CACHE_VERSION = 13 as const;
+export const USAGE_BASE_CACHE_VERSION = 14 as const;
 
 export interface CachedFile {
   size: number;
@@ -50,6 +52,8 @@ type SerializedRecord = readonly [
   reportedCostUsd: number | null,
   projectIndex: number,
   sessionTitle: string,
+  cacheCreation1hTokens: number,
+  forkCopy: 0 | 1,
 ];
 
 interface SerializedFile {
@@ -109,6 +113,8 @@ export function encodeScanCache(cache: ScanCache): SerializedCache {
         record.reportedCostUsd,
         intern(paths, pathIndex, record.projectPath),
         record.sessionTitle ?? "",
+        record.cacheCreation1hTokens ?? 0,
+        record.forkCopy ? 1 : 0,
       ]),
     };
   }
@@ -158,7 +164,7 @@ export function decodeScanCache(document: unknown): ScanCache {
     const records: UsageRecord[] = [];
     let corrupt = false;
     for (const row of entry.r) {
-      if (!Array.isArray(row) || row.length !== 12) {
+      if (!Array.isArray(row) || row.length !== 14) {
         corrupt = true;
         break;
       }
@@ -175,6 +181,8 @@ export function decodeScanCache(document: unknown): ScanCache {
         reportedCostUsd,
         projectIdx,
         sessionTitle,
+        cacheCreation1h,
+        forkCopy,
       ] = row as unknown as SerializedRecord;
       const model = typeof modelIdx === "number" ? models[modelIdx] : undefined;
       if (
@@ -187,6 +195,9 @@ export function decodeScanCache(document: unknown): ScanCache {
         !isNonNegativeFiniteNumber(uncached) ||
         !isNonNegativeFiniteNumber(cached) ||
         !isNonNegativeFiniteNumber(cacheCreation) ||
+        !isNonNegativeFiniteNumber(cacheCreation1h) ||
+        cacheCreation1h > cacheCreation ||
+        (forkCopy !== 0 && forkCopy !== 1) ||
         !isNonNegativeFiniteNumber(output) ||
         !isNonNegativeFiniteNumber(reasoning) ||
         reasoning > output ||
@@ -216,6 +227,8 @@ export function decodeScanCache(document: unknown): ScanCache {
         reportedCostUsd:
           typeof reportedCostUsd === "number" ? reportedCostUsd : null,
         dedupeKey: typeof dedupeKey === "string" ? dedupeKey : null,
+        ...(cacheCreation1h > 0 ? { cacheCreation1hTokens: cacheCreation1h } : {}),
+        ...(forkCopy === 1 ? { forkCopy: true } : {}),
       });
     }
     if (corrupt) continue;
