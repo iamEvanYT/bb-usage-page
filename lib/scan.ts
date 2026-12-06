@@ -5,7 +5,8 @@ import * as NodePath from "node:path";
 import * as NodeReadline from "node:readline";
 import { defaultCursorDatabasePath, readCursorAuth } from "./cursor-auth";
 import { fetchCursorUsage } from "./cursor-api";
-import { readDevinRecords, resolveDevinDatabases } from "./devin";
+import { DatabaseReads } from "./database-reads";
+import { resolveDevinDatabases } from "./devin";
 import {
   dayInTimeZone,
   localDayEndMs,
@@ -13,10 +14,7 @@ import {
   makeWindow,
 } from "./format";
 import { displayHomePath, isPathWithin } from "./host-path";
-import {
-  readOpenCodeRecords,
-  resolveOpenCodeDatabases,
-} from "./opencode";
+import { resolveOpenCodeDatabases } from "./opencode";
 import {
   extractCwdFromLine,
   inferProjectPathFromTranscriptPath,
@@ -32,6 +30,7 @@ import {
 import type { SqliteDatabase } from "./sqlite";
 import {
   BASE_CACHE_FILE,
+  DEVIN_CACHE_FILE,
   RATES_CACHE_FILE,
   SCAN_CACHE_FILE,
   usageDataPath,
@@ -77,6 +76,8 @@ const BASE_HOT_TTL_MS = 15_000;
 /** Always scan this far back so 7/30/90 switches are pure in-memory slices. */
 const BASE_WINDOW_DAYS = 90;
 const CURSOR_BASE_TTL_MS = 15 * 60 * 1000;
+/** Coalesce cache writes from rescans this close together. */
+const PERSIST_DELAY_MS = 30_000;
 
 interface TranscriptFile {
   path: string;
@@ -410,6 +411,8 @@ export class UsageScanner {
   private readonly scanCachePath: string;
   private readonly baseCachePath: string;
   private baseScan: BaseScan | null = null;
+  private readonly databases: DatabaseReads;
+  private persistTimer: ReturnType<typeof setTimeout> | null = null;
   private loadPromise: Promise<void> | null = null;
   /** Serialize reads so force/clear cannot race an in-flight walk. */
   private readChain: Promise<unknown> = Promise.resolve();
@@ -418,6 +421,7 @@ export class UsageScanner {
     this.ratesCachePath = usageDataPath(RATES_CACHE_FILE, deps.dataDir);
     this.scanCachePath = usageDataPath(SCAN_CACHE_FILE, deps.dataDir);
     this.baseCachePath = usageDataPath(BASE_CACHE_FILE, deps.dataDir);
+    this.databases = new DatabaseReads(usageDataPath(DEVIN_CACHE_FILE, deps.dataDir));
   }
 
   private log(message: string): void {
@@ -434,6 +438,7 @@ export class UsageScanner {
       const [scanRaw, baseRaw] = await Promise.all([
         NodeFSP.readFile(this.scanCachePath, "utf8").catch(() => null),
         NodeFSP.readFile(this.baseCachePath, "utf8").catch(() => null),
+        this.databases.load(),
       ]);
       if (scanRaw) {
         try {
@@ -464,6 +469,10 @@ export class UsageScanner {
   }
 
   private async persistCaches(): Promise<void> {
+    await Promise.all([this.databases.persist(), this.persistParseCaches()]);
+  }
+
+  private async persistParseCaches(): Promise<void> {
     if (!this.fileCacheDirty && !this.baseCacheDirty) return;
     await NodeFSP.mkdir(this.deps.dataDir, { recursive: true });
     const writes: Promise<void>[] = [];
@@ -494,7 +503,27 @@ export class UsageScanner {
     await Promise.all(writes);
   }
 
+  /**
+   * Write caches a little later so a burst of rescans (an agent writing its
+   * transcript every few seconds) rewrites the multi-megabyte parse cache once.
+   * Dispose flushes whatever is still pending.
+   */
+  private schedulePersist(): void {
+    if (this.persistTimer) return;
+    this.persistTimer = setTimeout(() => {
+      this.persistTimer = null;
+      this.flush().catch((error: unknown) => {
+        this.log(`could not persist usage caches: ${String(error)}`);
+      });
+    }, PERSIST_DELAY_MS);
+    this.persistTimer.unref?.();
+  }
+
   async flush(): Promise<void> {
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = null;
+    }
     // Share the read queue so a dispose-triggered flush cannot snapshot cache
     // state while a scan is still mutating it.
     await this.serialize(() => this.persistCaches());
@@ -518,6 +547,7 @@ export class UsageScanner {
     await Promise.all([
       NodeFSP.unlink(this.scanCachePath).catch(() => undefined),
       NodeFSP.unlink(this.baseCachePath).catch(() => undefined),
+      this.databases.clear(),
     ]);
     this.log("cleared durable scan + base caches");
   }
@@ -801,10 +831,7 @@ export class UsageScanner {
     let skippedFiles = 0;
 
     for (const database of databases) {
-      const result =
-        provider === "opencode"
-          ? await readOpenCodeRecords(database.path, sinceMs)
-          : await readDevinRecords(database.path, sinceMs);
+      const result = await this.databases.read(provider, database, sinceMs);
       if (!result.ok) {
         skippedFiles += 1;
         messages.push(result.message);
@@ -1170,8 +1197,7 @@ export class UsageScanner {
       filesParsed,
     };
     this.baseCacheDirty = true;
-
-    await this.persistCaches();
+    this.schedulePersist();
 
     this.log(
       `scanned usage base ${cover.sinceDay}..${cover.untilDay} in ${Date.now() - started}ms ` +

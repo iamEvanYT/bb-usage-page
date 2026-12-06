@@ -15,3 +15,9 @@ export function usageDataPath(fileName: string, dataDir: string): string {
 
 /** Last scan received from each other bb machine, shown while it is offline. */
 export const MACHINE_SCANS_CACHE_FILE = "usage-machine-scans.json";
+
+/** Provider session ids each bb thread has used, read from thread events. */
+export const THREAD_IDENTITIES_CACHE_FILE = "usage-thread-identities.json";
+
+/** Devin usage already read, so a restart only reads newer database rows. */
+export const DEVIN_CACHE_FILE = "usage-devin-cache.json";

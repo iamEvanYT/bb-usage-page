@@ -108,3 +108,75 @@ test("source reports are labeled per machine and unreachable machines are flagge
     { name: "NAS", checked: false },
   ]);
 });
+
+async function until(check: () => boolean | Promise<boolean>): Promise<void> {
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    if (await check()) return;
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.fail("condition never became true");
+}
+
+test("an expired remote scan answers at once and refreshes in the background", async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "usage-machines-swr-test-"));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  let now = 1_000_000;
+  t.mock.method(Date, "now", () => now);
+  let version = 1;
+  let remoteFails = false;
+  let release: (() => void) | null = null;
+  let refreshed = 0;
+  const collector = new MachineCollector({
+    dataDir,
+    listMachines: async () => [
+      { id: "mac", name: "Mac", local: true, connected: true },
+      { id: "pc", name: "PC", local: false, connected: true },
+    ],
+    scanLocal: async () => testScan([testBucket("2026-10-02", "claude", "a", 1)]),
+    scanRemote: async () => {
+      if (version > 1) await new Promise<void>((resolve) => { release = resolve; });
+      if (remoteFails) throw new Error("worker crashed");
+      return testScan([testBucket("2026-10-03", "codex", "b", version)], version);
+    },
+    onRemoteRefreshed: () => { refreshed += 1; },
+  });
+  const request = {
+    ...testWindow,
+    force: false,
+    providers: ["claude", "codex"] as UsageProviderKind[],
+    claudeDirs: ["~/.claude"],
+  };
+  const remoteScannedAt = async () =>
+    (await collector.collect(request, {})).machines[1];
+
+  assert.equal((await remoteScannedAt()).scannedAt, new Date(1).toISOString());
+
+  // Past the hot TTL, the old scan answers while version 2 is still running.
+  version = 2;
+  now += 20_000;
+  const served = await remoteScannedAt();
+  assert.equal(served.status, "ok");
+  assert.equal(served.scannedAt, new Date(1).toISOString());
+  release!();
+  await until(() => refreshed === 1);
+  assert.equal((await remoteScannedAt()).scannedAt, new Date(2).toISOString());
+
+  // A failed background refresh marks the machine stale with its error.
+  remoteFails = true;
+  now += 20_000;
+  await remoteScannedAt();
+  release!();
+  let failed = await remoteScannedAt();
+  await until(async () => (failed = await remoteScannedAt()).status === "stale");
+  assert.equal(failed.status, "stale");
+  assert.match(failed.message ?? "", /worker crashed/);
+  assert.equal(refreshed, 1);
+
+  // The CLI waits for the machine instead.
+  remoteFails = false;
+  version = 1;
+  now += 20_000;
+  const waited = await collector.collect(request, { waitForRemote: true });
+  assert.equal(waited.machines[1].status, "ok");
+  assert.equal(waited.machines[1].scannedAt, new Date(1).toISOString());
+});

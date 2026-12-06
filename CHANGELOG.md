@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The Usage page opens with the last numbers it showed and refreshes behind
+  them, and switching windows, machines, or breakdowns back within 15 seconds
+  no longer asks the server again.
+- The Threads breakdown loads in well under a second. Thread identities are
+  read in the background after the page loads, only from the two event types
+  that carry them, and kept on disk across bb restarts.
+- Rescans after new agent activity are much faster: Devin reads only rows
+  added since its last read, even across bb restarts, and Devin and OpenCode
+  databases are not read again while unchanged. Renamed Devin sessions still
+  show their new title.
+- Parse caches are written to disk at most every 30 seconds instead of after
+  every rescan.
+- Other machines answer from their last scan while a fresh one runs in the
+  background, so a slow machine no longer holds up the page. `bb usage show`
+  still waits for every machine.
+
 ### Fixed
 
 - Claude Code forks no longer count the parent's history again. Forked

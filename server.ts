@@ -30,10 +30,16 @@ import {
   preferencesViewSchema,
   usagePreferencesSchema,
 } from "./lib/rpc-schema";
+import { THREAD_IDENTITIES_CACHE_FILE, usageDataPath } from "./lib/plugin-data";
 import { reportSources, UsageScanner } from "./lib/scan";
 import { combineScans, mergeSummary } from "./lib/summary";
-import { ThreadResolver } from "./lib/threads";
-import type { MergedUsage, ProjectTotals, UsageProviderKind } from "./lib/types";
+import { ThreadList, ThreadResolver } from "./lib/threads";
+import {
+  USAGE_UPDATED_CHANNEL,
+  type MergedUsage,
+  type ProjectTotals,
+  type UsageProviderKind,
+} from "./lib/types";
 
 const USAGE_COMMAND = "bb usage show [--days 7|30|90] [--force]";
 /** A first scan of a large transcript folder on another machine can be slow. */
@@ -140,86 +146,39 @@ function parseCliOptions(argv: readonly string[]): UsageCliOptions {
 }
 
 async function attachEnvironmentThreads(
-  bb: BbPluginApi,
+  threadList: ThreadList,
   rows: ProjectTotals[],
 ): Promise<ProjectTotals[]> {
-  const envIds = [
-    ...new Set(
-      rows
-        .map((row) => environmentIdFromProjectRow(row))
-        .filter((id): id is string => id !== null),
-    ),
-  ];
-  if (envIds.length === 0) return rows;
-
-  const projectIds = new Set<string>();
-  await Promise.all(
-    envIds.map(async (environmentId) => {
-      try {
-        const environment = await bb.sdk.environments.get({ environmentId });
-        projectIds.add(environment.projectId);
-      } catch {
-        // Destroyed environments stay unlabeled.
-      }
-    }),
+  const envIds = new Set(
+    rows
+      .map((row) => environmentIdFromProjectRow(row))
+      .filter((id): id is string => id !== null),
   );
-  if (projectIds.size === 0) return applyEnvironmentThreads(rows, new Map());
+  if (envIds.size === 0) return rows;
 
   const threadsByEnv = new Map<
     string,
     { threadId: string; title: string; attention: number; archived: boolean }
   >();
-  await Promise.all(
-    [...projectIds].map(async (projectId) => {
-      try {
-        const listed = await listProjectThreads(bb, projectId);
-        for (const thread of listed) {
-          if (!thread.environmentId || thread.deletedAt !== null) continue;
-          const title = thread.title || thread.titleFallback;
-          if (!title) continue;
-          const next = {
-            threadId: thread.id,
-            title,
-            attention: thread.latestAttentionAt,
-            archived: thread.archivedAt !== null,
-          };
-          const current = threadsByEnv.get(thread.environmentId);
-          if (current && !isPreferredThread(next, current)) continue;
-          threadsByEnv.set(thread.environmentId, next);
-        }
-      } catch {
-        // Thread list failures must not blank Model / Day / Project.
-      }
-    }),
-  );
-
-  return applyEnvironmentThreads(rows, threadsByEnv);
-}
-
-const THREAD_PAGE_SIZE = 200;
-const THREAD_PAGE_CAP = 2000;
-
-async function listProjectThreads(
-  bb: BbPluginApi,
-  projectId: string,
-) {
-  const out: Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["list"]>> = [];
-  for (const archived of [false, true] as const) {
-    let offset = 0;
-    while (offset < THREAD_PAGE_CAP) {
-      const page = await bb.sdk.threads.list({
-        projectId,
-        includeHidden: true,
-        ...(archived ? { archived: true } : {}),
-        limit: THREAD_PAGE_SIZE,
-        offset,
-      });
-      out.push(...page);
-      if (page.length < THREAD_PAGE_SIZE) break;
-      offset += page.length;
+  try {
+    for (const thread of await threadList.all()) {
+      if (!thread.environmentId || !envIds.has(thread.environmentId)) continue;
+      const title = thread.title || thread.titleFallback;
+      if (!title) continue;
+      const next = {
+        threadId: thread.id,
+        title,
+        attention: thread.latestAttentionAt,
+        archived: thread.archivedAt !== null,
+      };
+      const current = threadsByEnv.get(thread.environmentId);
+      if (current && !isPreferredThread(next, current)) continue;
+      threadsByEnv.set(thread.environmentId, next);
     }
+  } catch {
+    // Thread list failures must not blank Model / Day / Project.
   }
-  return out;
+  return applyEnvironmentThreads(rows, threadsByEnv);
 }
 
 function isPreferredThread(
@@ -337,7 +296,11 @@ export default async function plugin(bb: BbPluginApi) {
   const dataDir = NodePath.dirname(bb.storage.database().name);
   const log = (message: string) => bb.log.info(message);
   const scanner = new UsageScanner({ dataDir, log });
-  const threadResolver = new ThreadResolver();
+  const threadList = new ThreadList(bb);
+  const threadResolver = new ThreadResolver(bb, threadList, {
+    cachePath: usageDataPath(THREAD_IDENTITIES_CACHE_FILE, dataDir),
+    log,
+  });
   const hostClient = bb.hosts.experimental_client({ contract: hostContract });
   const listMachines = machineLister(bb);
 
@@ -382,6 +345,9 @@ export default async function plugin(bb: BbPluginApi) {
         { hostId, timeoutMs: REMOTE_SCAN_TIMEOUT_MS },
       );
     },
+    onRemoteRefreshed() {
+      bb.realtime.publish(USAGE_UPDATED_CHANNEL, null);
+    },
   });
 
   /** Scan every selected machine and merge them into one usage summary. */
@@ -392,6 +358,8 @@ export default async function plugin(bb: BbPluginApi) {
     force: boolean;
     includeThreads?: boolean;
     excludeMachineIds?: readonly string[];
+    /** Wait for every machine's fresh scan (the CLI has no later update). */
+    waitForRemote?: boolean;
   }): Promise<MergedUsage> {
     const started = Date.now();
     const current = await preferences();
@@ -405,7 +373,7 @@ export default async function plugin(bb: BbPluginApi) {
         providers,
         claudeDirs: current.claudeDirs,
       },
-      { excludeMachineIds: input.excludeMachineIds },
+      { excludeMachineIds: input.excludeMachineIds, waitForRemote: input.waitForRemote },
     );
     const combined = combineScans(parts, input, {
       scanDurationMs: Date.now() - started,
@@ -440,22 +408,22 @@ export default async function plugin(bb: BbPluginApi) {
       // Folder-name merge still runs without a live project list.
     }
     const projects = applyProjectCatalog(merged.projects, catalog);
-    let threads = merged.threads;
-    if (includeThreads) {
-      try {
-        threads = await threadResolver.resolve(bb, threads);
-      } catch (error) {
-        // Session IDs remain usable when the bb thread catalog is unavailable.
-        bb.log.warn(`Thread usage titles unavailable: ${errorMessage(error)}`);
-      }
-    }
+    const [threads, labeledProjects] = await Promise.all([
+      includeThreads
+        ? threadResolver.resolve(merged.threads).catch((error: unknown) => {
+            // Session IDs remain usable when the bb thread catalog is unavailable.
+            bb.log.warn(`Thread usage titles unavailable: ${errorMessage(error)}`);
+            return merged.threads;
+          })
+        : merged.threads,
+      attachEnvironmentThreads(threadList, projects),
+    ]);
+    // Read new thread identities now so opening Threads later is instant.
+    if (!includeThreads) threadResolver.warm();
     return {
       ...merged,
       threads,
-      projects: finalizeProjectRows(
-        await attachEnvironmentThreads(bb, projects),
-        merged.costUsd,
-      ),
+      projects: finalizeProjectRows(labeledProjects, merged.costUsd),
     };
   }
 
@@ -516,7 +484,7 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   bb.onDispose(async () => {
-    await Promise.all([scanner.flush(), collector.flush()]);
+    await Promise.all([scanner.flush(), collector.flush(), threadResolver.flush()]);
   });
 
   bb.cli.register({
@@ -537,6 +505,7 @@ export default async function plugin(bb: BbPluginApi) {
       const merged = await readUsage({
         ...makeWindow(options.days),
         force: options.force,
+        waitForRemote: true,
       });
       return { exitCode: 0, stdout: cliReport(merged) };
     },

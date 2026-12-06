@@ -1,17 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { useBbNavigate, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
+import { useEffect, useMemo, useState } from "react";
+import { useBbNavigate } from "@get-bb/plugin-sdk/app";
 import { ReloadIcon } from "@hugeicons/core-free-icons";
 import { HugeiconsIcon } from "@hugeicons/react";
-import type { rpcContract } from "../../server";
-import type {
-  MergedUsage,
-  UsageChartMetric,
-  UsageProviderKind,
-} from "../../lib/types";
-import {
-  DEFAULT_ENABLED_PROVIDERS,
-  PREFERENCES_CHANNEL,
-} from "../../lib/preferences";
+import type { UsageChartMetric, UsageProviderKind } from "../../lib/types";
+import { DEFAULT_ENABLED_PROVIDERS } from "../../lib/preferences";
 import {
   enumerateDays,
   formatCount,
@@ -26,6 +18,7 @@ import { MachineNotices, MachinePicker, useExcludedMachines } from "./machines";
 import { PROVIDER_COLOR, PROVIDER_LABEL, ProviderMark } from "./providers";
 import { SegmentedControl, type SegmentedOption } from "./segmented-control";
 import { UsageChartLegend, UsageChartSkeleton, UsageProviderChart } from "./usage-chart";
+import { useUsage } from "./use-usage";
 
 type WindowDays = 7 | 30 | 90;
 type Breakdown = "model" | "project" | "thread" | "day";
@@ -51,32 +44,24 @@ const NUMBER_CELL = "py-2 pl-3 text-right whitespace-nowrap tabular-nums";
 const SKELETON_DELAY_MS = 30;
 
 export function UsagePage() {
-  const rpc = useRpc<typeof rpcContract>();
   const [windowDays, setWindowDays] = useState<WindowDays>(30);
   const [metric, setMetric] = useState<UsageChartMetric>("cost");
   const [breakdown, setBreakdown] = useState<Breakdown>("model");
-  const [merged, setMerged] = useState<MergedUsage | null>(null);
   const [excludedMachines, setExcludedMachines] = useExcludedMachines();
-  const [threadsResolved, setThreadsResolved] = useState(false);
-  const includeThreads = breakdown === "thread";
-  const detailRows = includeThreads ? merged?.threads ?? [] : merged?.projects ?? [];
-  const [error, setError] = useState<string | null>(null);
-  const [refreshing, setRefreshing] = useState(false);
-  const [showSkeleton, setShowSkeleton] = useState(true);
-  const [reloadKey, setReloadKey] = useState(0);
   const [windowVersion, setWindowVersion] = useState(0);
-  const hasLoadedRef = useRef(false);
-  const forceRefreshRef = useRef(false);
-
-  useRealtime(PREFERENCES_CHANNEL, () => setReloadKey((value) => value + 1));
+  const includeThreads = breakdown === "thread";
 
   const window = useMemo(() => makeWindow(windowDays), [windowDays, windowVersion]);
-  const dataMatchesWindow =
-    merged !== null &&
-    merged.sinceDay === window.sinceDay &&
-    merged.untilDay === window.untilDay &&
-    merged.timeZone === window.timeZone;
-  const waitingForData = !dataMatchesWindow && !error;
+  const {
+    usage: merged,
+    threadsResolved,
+    error,
+    refreshing,
+    refresh,
+  } = useUsage({ ...window, excludeMachineIds: excludedMachines }, includeThreads);
+  const detailRows = includeThreads ? merged?.threads ?? [] : merged?.projects ?? [];
+  const waitingForData = merged === null && !error;
+  const [showSkeleton, setShowSkeleton] = useState(waitingForData);
 
   useEffect(() => {
     if (!waitingForData) {
@@ -89,47 +74,6 @@ export function UsagePage() {
     );
     return () => globalThis.clearTimeout(timeout);
   }, [waitingForData]);
-
-  useEffect(() => {
-    let cancelled = false;
-    let settled = false;
-    const force = forceRefreshRef.current;
-    // Consume force for this request; if cleanup cancels before settle, put
-    // it back so Strict Mode / rapid toggles still hard-refresh once.
-    forceRefreshRef.current = false;
-    if (hasLoadedRef.current) setRefreshing(true);
-    if (includeThreads) setThreadsResolved(false);
-    setError(null);
-    void rpc
-      .call("getUsage", {
-        timeZone: window.timeZone,
-        sinceDay: window.sinceDay,
-        untilDay: window.untilDay,
-        force,
-        includeThreads,
-        ...(excludedMachines.length > 0 ? { excludeMachineIds: excludedMachines } : {}),
-      })
-      .then((result) => {
-        settled = true;
-        if (!cancelled) {
-          hasLoadedRef.current = true;
-          setMerged(result);
-          setThreadsResolved(includeThreads);
-          setRefreshing(false);
-        }
-      })
-      .catch((err: unknown) => {
-        settled = true;
-        if (!cancelled) {
-          setError(err instanceof Error ? err.message : String(err));
-          setRefreshing(false);
-        }
-      });
-    return () => {
-      cancelled = true;
-      if (force && !settled) forceRefreshRef.current = true;
-    };
-  }, [rpc, reloadKey, window.sinceDay, window.timeZone, window.untilDay, windowDays, includeThreads, excludedMachines]);
 
   // A remembered selection can leave nothing selected after machines are
   // removed or re-enrolled; fall back to every machine.
@@ -216,10 +160,7 @@ export function UsagePage() {
             />
             <button
               type="button"
-              onClick={() => {
-                forceRefreshRef.current = true;
-                setReloadKey((value) => value + 1);
-              }}
+              onClick={refresh}
               aria-label="Refresh usage"
               disabled={refreshing}
               className={cn(
@@ -234,12 +175,17 @@ export function UsagePage() {
 
         {showSkeleton ? (
           <UsageSkeleton providers={visibleProviders} />
-        ) : error ? (
+        ) : error && !merged ? (
           <div className="rounded-md border border-destructive/40 px-4 py-3 text-sm text-destructive">
             Failed to load usage: {error}
           </div>
         ) : merged ? (
           <>
+            {error ? (
+              <div className="rounded-md border border-destructive/40 px-4 py-3 text-sm text-destructive">
+                Couldn't refresh usage, showing the last numbers: {error}
+              </div>
+            ) : null}
             <MachineNotices machines={machines} />
             {cursorWarning ? (
               <div

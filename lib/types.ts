@@ -6,6 +6,8 @@ export type UsageProviderKind =
   | "opencode"
   | "devin";
 export const CURSOR_ACCOUNT_PROJECT_PATH = "\0cursor-account";
+/** Published when a background refresh has newer usage than the page shows. */
+export const USAGE_UPDATED_CHANNEL = "usage-updated";
 export type UsageCostSource = "providerReported" | "modelPriced" | "unpriced";
 export type UsageChartMetric = "cost" | "tokens";
 

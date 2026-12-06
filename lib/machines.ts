@@ -37,6 +37,8 @@ export interface MachineCollectorDeps {
   listMachines(): Promise<MachineInfo[]>;
   scanLocal(request: MachineScanRequest): Promise<MachineScan>;
   scanRemote(machineId: string, request: MachineScanRequest): Promise<MachineScan>;
+  /** A background refresh stored a newer scan from another machine. */
+  onRemoteRefreshed?: () => void;
   log?: (message: string) => void;
 }
 
@@ -97,16 +99,25 @@ export class MachineCollector {
   private cache = new Map<string, CachedScan>();
   private loading: Promise<void> | null = null;
   private dirty = false;
+  private flushing: Promise<void> = Promise.resolve();
   private inFlight = new Map<string, Promise<MachineScan>>();
+  /** When each machine was last refreshed in the background. */
+  private backgroundAttempts = new Map<string, number>();
+  /** Why a machine's last background refresh failed, until one succeeds. */
+  private backgroundFailures = new Map<string, string>();
   private readonly cachePath: string;
 
   constructor(private readonly deps: MachineCollectorDeps) {
     this.cachePath = usageDataPath(MACHINE_SCANS_CACHE_FILE, deps.dataDir);
   }
 
+  /**
+   * `waitForRemote` waits for every reachable machine instead of answering
+   * from a remote's last matching scan while it refreshes in the background.
+   */
   async collect(
     request: MachineScanRequest,
-    selection: { excludeMachineIds?: readonly string[] },
+    selection: { excludeMachineIds?: readonly string[]; waitForRemote?: boolean },
   ): Promise<CollectResult> {
     await this.ensureLoaded();
     const machines = await this.deps.listMachines();
@@ -119,7 +130,7 @@ export class MachineCollector {
         const selected = !excluded.has(machine.id);
         return machine.local
           ? this.collectLocal(machine, selected, request)
-          : this.collectRemote(machine, selected, request, key);
+          : this.collectRemote(machine, selected, request, key, selection.waitForRemote === true);
       }),
     );
     await this.flush();
@@ -132,7 +143,13 @@ export class MachineCollector {
     };
   }
 
-  async flush(): Promise<void> {
+  /** Writes run one at a time; background refreshes also persist. */
+  flush(): Promise<void> {
+    this.flushing = this.flushing.then(() => this.write());
+    return this.flushing;
+  }
+
+  private async write(): Promise<void> {
     if (!this.dirty) return;
     this.dirty = false;
     try {
@@ -177,6 +194,7 @@ export class MachineCollector {
     selected: boolean,
     request: MachineScanRequest,
     key: string,
+    waitForRemote: boolean,
   ): Promise<Collected> {
     const cached = this.cache.get(machine.id);
     const result = (
@@ -194,22 +212,31 @@ export class MachineCollector {
     // show beside them in the picker.
     if (!selected) return result(cached?.scan, "skipped");
 
-    const fresh =
+    const matching =
       cached !== undefined &&
       machine.connected &&
       !request.force &&
       cached.key === key &&
       cached.scan.sinceDay <= request.sinceDay &&
-      cached.scan.untilDay >= request.untilDay &&
-      Date.now() - cached.fetchedAtMs < REMOTE_HOT_TTL_MS;
-    if (fresh) return result(cached.scan, "ok");
+      cached.scan.untilDay >= request.untilDay;
+    if (matching && Date.now() - cached.fetchedAtMs < REMOTE_HOT_TTL_MS) {
+      return result(cached.scan, "ok");
+    }
+    // Answer from the last matching scan and refresh behind it; a slow
+    // machine should not hold up the whole page.
+    if (matching && !waitForRemote) {
+      this.refreshInBackground(machine, request, key);
+      const failure = this.backgroundFailures.get(machine.id);
+      return failure === undefined
+        ? result(cached.scan, "ok")
+        : result(cached.scan, "stale", failure);
+    }
 
     let failure = `${machine.name} is offline.`;
     if (machine.connected) {
       try {
         const scan = await this.scanRemote(machine.id, request, key);
-        this.cache.set(machine.id, { key, fetchedAtMs: Date.now(), scan });
-        this.dirty = true;
+        this.store(machine.id, key, scan);
         return result(scan, "ok");
       } catch (error) {
         failure = errorMessage(error);
@@ -221,6 +248,37 @@ export class MachineCollector {
     const settingsNote =
       cached.key === key ? "" : " Its last scan used different settings.";
     return result(cached.scan, "stale", `${failure}${settingsNote}`);
+  }
+
+  private store(machineId: string, key: string, scan: MachineScan): void {
+    this.cache.set(machineId, { key, fetchedAtMs: Date.now(), scan });
+    this.backgroundFailures.delete(machineId);
+    this.dirty = true;
+  }
+
+  /**
+   * Refresh a remote machine's scan without waiting for it. Attempts are
+   * spaced by the hot TTL so a failing machine is not asked on every load.
+   */
+  private refreshInBackground(
+    machine: MachineInfo,
+    request: MachineScanRequest,
+    key: string,
+  ): void {
+    const attempted = this.backgroundAttempts.get(machine.id);
+    if (attempted !== undefined && Date.now() - attempted < REMOTE_HOT_TTL_MS) return;
+    this.backgroundAttempts.set(machine.id, Date.now());
+    this.scanRemote(machine.id, request, key)
+      .then(async (scan) => {
+        this.store(machine.id, key, scan);
+        await this.flush();
+        this.deps.onRemoteRefreshed?.();
+      })
+      .catch((error: unknown) => {
+        const failure = errorMessage(error);
+        this.backgroundFailures.set(machine.id, failure);
+        this.deps.log?.(`usage scan failed on ${machine.name}: ${failure}`);
+      });
   }
 
   /** Share one in-flight scan per machine and request between callers. */

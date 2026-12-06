@@ -154,6 +154,8 @@ test("local changes retain file caches and reuse Cursor until its own cache expi
   // A process restart must retain both the restored file and Cursor's fetch time.
   now += 16_000;
   await addUsage(active);
+  // bb flushes caches when it disposes the plugin.
+  await scanner.flush();
   scanner = new UsageScanner({ dataDir });
   const restarted = await readSummary(scanner, input);
   assert.equal(restarted.stats.filesParsed, 1);

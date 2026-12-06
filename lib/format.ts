@@ -149,8 +149,28 @@ export function makeWindow(
   };
 }
 
+/**
+ * Every current UTC offset is a whole number of 15 minutes, so days only
+ * change on 15-minute boundaries and a slot's day can be reused.
+ */
+const DAY_SLOT_MS = 15 * 60_000;
+const MAX_CACHED_DAY_SLOTS = 50_000;
+const daySlots = new Map<string, Map<number, string>>();
+
 export function dayInTimeZone(timestampMs: number, timeZone: string): string {
-  return dayFormatter(timeZone).format(new Date(timestampMs));
+  let slots = daySlots.get(timeZone);
+  if (!slots) {
+    slots = new Map();
+    daySlots.set(timeZone, slots);
+  }
+  const slot = Math.floor(timestampMs / DAY_SLOT_MS);
+  let day = slots.get(slot);
+  if (day === undefined) {
+    if (slots.size >= MAX_CACHED_DAY_SLOTS) slots.clear();
+    day = dayFormatter(timeZone).format(new Date(slot * DAY_SLOT_MS));
+    slots.set(slot, day);
+  }
+  return day;
 }
 
 const wallClockFormatters = new Map<string, Intl.DateTimeFormat>();
