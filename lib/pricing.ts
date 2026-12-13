@@ -1,6 +1,6 @@
 import type { UsageCostSource, UsageRecord, UsageTokenTotals } from "./types";
 
-export interface ModelRate {
+export interface TokenRates {
   inputCostPerToken: number;
   outputCostPerToken: number;
   cacheReadCostPerToken: number;
@@ -8,19 +8,22 @@ export interface ModelRate {
   cacheCreation1hCostPerToken: number;
 }
 
+/** Rates that replace the base rates once a prompt exceeds `aboveTokens`. */
+export interface LongContextRates extends TokenRates {
+  aboveTokens: number;
+}
+
+export interface ModelRate extends TokenRates {
+  /** Long-context tiers, by ascending threshold. */
+  longContext: readonly LongContextRates[];
+}
+
 export type RateTable = Map<string, ModelRate>;
 
-interface LiteLlmEntry {
-  input_cost_per_token?: unknown;
-  output_cost_per_token?: unknown;
-  cache_read_input_token_cost?: unknown;
-  cache_creation_input_token_cost?: unknown;
-  cache_creation_input_token_cost_above_1hr?: unknown;
-  input_cost_per_token_priority?: unknown;
-  output_cost_per_token_priority?: unknown;
-  cache_read_input_token_cost_priority?: unknown;
-  cache_creation_input_token_cost_priority?: unknown;
-}
+type LiteLlmEntry = Record<string, unknown>;
+
+/** LiteLLM's suffix for a service tier: standard, or OpenAI's priority tier. */
+type ServiceTier = "" | "_priority";
 
 function nonNegativeFiniteNumber(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) && value >= 0
@@ -53,24 +56,63 @@ export function isIgnoredUsageModel(model: string): boolean {
   return normalized === "synthetic" || normalized === "<synthetic>";
 }
 
-function modelRate(
-  inputCost: unknown,
-  outputCost: unknown,
-  cacheReadCost: unknown,
-  cacheCreationCost: unknown,
-  cacheCreation1hCost?: unknown,
-): ModelRate | null {
-  const input = nonNegativeFiniteNumber(inputCost);
-  const output = nonNegativeFiniteNumber(outputCost);
+/**
+ * One tier's rates from LiteLLM fields named `<field><tier><service>`, such as
+ * `input_cost_per_token_above_272k_tokens_priority`. A long-context tier
+ * keeps the base rate for any field it omits.
+ */
+function tokenRates(
+  entry: LiteLlmEntry,
+  tier: string,
+  service: ServiceTier,
+  base?: TokenRates,
+): TokenRates | null {
+  const cost = (field: string) => nonNegativeFiniteNumber(entry[`${field}${tier}${service}`]);
+  const input = cost("input_cost_per_token");
+  const output = cost("output_cost_per_token") ?? base?.outputCostPerToken ?? null;
   if (input === null || output === null) return null;
-  const cacheCreation = nonNegativeFiniteNumber(cacheCreationCost) ?? input;
+  const cacheCreation =
+    cost("cache_creation_input_token_cost") ?? base?.cacheCreationCostPerToken ?? input;
   return {
     inputCostPerToken: input,
     outputCostPerToken: output,
-    cacheReadCostPerToken: nonNegativeFiniteNumber(cacheReadCost) ?? input,
+    cacheReadCostPerToken:
+      cost("cache_read_input_token_cost") ?? base?.cacheReadCostPerToken ?? input,
     cacheCreationCostPerToken: cacheCreation,
-    cacheCreation1hCostPerToken: nonNegativeFiniteNumber(cacheCreation1hCost) ?? cacheCreation,
+    cacheCreation1hCostPerToken:
+      cost("cache_creation_input_token_cost_above_1hr") ??
+      base?.cacheCreation1hCostPerToken ??
+      cacheCreation,
   };
+}
+
+const LONG_CONTEXT_INPUT_FIELD =
+  /^input_cost_per_token(?<tier>_above_(?<thousands>\d+)k_tokens)(?<service>.*)$/u;
+
+function modelRate(entry: LiteLlmEntry, service: ServiceTier): ModelRate | null {
+  const base = tokenRates(entry, "", service);
+  if (!base) return null;
+  const longContext: LongContextRates[] = [];
+  for (const field of Object.keys(entry)) {
+    const groups = LONG_CONTEXT_INPUT_FIELD.exec(field)?.groups;
+    if (!groups || groups.service !== service) continue;
+    const rates = tokenRates(entry, groups.tier, service, base);
+    if (rates) longContext.push({ aboveTokens: Number(groups.thousands) * 1000, ...rates });
+  }
+  longContext.sort((a, b) => a.aboveTokens - b.aboveTokens);
+  return { ...base, longContext };
+}
+
+function tokenRatesKey(rates: TokenRates): string {
+  return `${rates.inputCostPerToken}:${rates.outputCostPerToken}:${rates.cacheReadCostPerToken}:${rates.cacheCreationCostPerToken}:${rates.cacheCreation1hCostPerToken}`;
+}
+
+/** Every price in a rate, for equality checks and cache keys. */
+export function rateKey(rate: ModelRate): string {
+  return [
+    tokenRatesKey(rate),
+    ...rate.longContext.map((tier) => `>${tier.aboveTokens}:${tokenRatesKey(tier)}`),
+  ].join("|");
 }
 
 export function parseRateTable(document: unknown): RateTable {
@@ -83,22 +125,11 @@ export function parseRateTable(document: unknown): RateTable {
     const entry = raw as LiteLlmEntry;
     const normalizedName = fullModelName(name);
     if (normalizedName.length === 0) continue;
-    const standard = modelRate(
-      entry.input_cost_per_token,
-      entry.output_cost_per_token,
-      entry.cache_read_input_token_cost,
-      entry.cache_creation_input_token_cost,
-      entry.cache_creation_input_token_cost_above_1hr,
-    );
+    const standard = modelRate(entry, "");
     if (!standard) continue;
     entries.push({ name: normalizedName, rate: standard });
     // OpenAI's priority tier, priced as a `<model>-priority` pseudo-model.
-    const priority = modelRate(
-      entry.input_cost_per_token_priority,
-      entry.output_cost_per_token_priority,
-      entry.cache_read_input_token_cost_priority,
-      entry.cache_creation_input_token_cost_priority,
-    );
+    const priority = modelRate(entry, "_priority");
     if (priority) entries.push({ name: `${normalizedName}-priority`, rate: priority });
   }
 
@@ -112,14 +143,7 @@ export function parseRateTable(document: unknown): RateTable {
     const existing = aliases.get(alias);
     if (existing === undefined) {
       aliases.set(alias, rate);
-    } else if (
-      existing !== null &&
-      (existing.inputCostPerToken !== rate.inputCostPerToken ||
-        existing.outputCostPerToken !== rate.outputCostPerToken ||
-        existing.cacheReadCostPerToken !== rate.cacheReadCostPerToken ||
-        existing.cacheCreationCostPerToken !== rate.cacheCreationCostPerToken ||
-        existing.cacheCreation1hCostPerToken !== rate.cacheCreation1hCostPerToken)
-    ) {
+    } else if (existing !== null && rateKey(existing) !== rateKey(rate)) {
       aliases.set(alias, null);
     }
   }
@@ -144,6 +168,28 @@ function validTotals(totals: UsageTokenTotals): boolean {
   );
 }
 
+/**
+ * The rates one request pays, or null when its model or totals cannot be
+ * priced. A prompt (uncached, cached, and cache-write input) longer than a
+ * long-context threshold pays the highest such tier's rates.
+ */
+function requestRates(
+  table: RateTable,
+  model: string,
+  totals: UsageTokenTotals,
+): TokenRates | null {
+  if (!validTotals(totals)) return null;
+  const base = lookupRate(table, model);
+  if (base === null) return null;
+  const promptTokens =
+    totals.uncachedInputTokens + totals.cachedInputTokens + totals.cacheCreationTokens;
+  let rates: TokenRates = base;
+  for (const tier of base.longContext) {
+    if (promptTokens > tier.aboveTokens) rates = tier;
+  }
+  return rates;
+}
+
 export function priceUsage(
   table: RateTable,
   {
@@ -161,8 +207,7 @@ export function priceUsage(
   ) {
     return { costUsd: reportedCostUsd, costSource: "providerReported" };
   }
-  if (!validTotals(totals)) return { costUsd: 0, costSource: "unpriced" };
-  const rate = lookupRate(table, model);
+  const rate = requestRates(table, model, totals);
   if (rate === null) return { costUsd: 0, costSource: "unpriced" };
   const costUsd =
     totals.uncachedInputTokens * rate.inputCostPerToken +
@@ -181,8 +226,7 @@ export function cacheSavingsUsd(
   model: string,
   totals: UsageTokenTotals,
 ): number {
-  if (!validTotals(totals)) return 0;
-  const rate = lookupRate(table, model);
+  const rate = requestRates(table, model, totals);
   if (rate === null) return 0;
   const savings =
     totals.cachedInputTokens *

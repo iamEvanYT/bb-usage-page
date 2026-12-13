@@ -25,6 +25,7 @@ import {
   LITELLM_RATES_URL,
   parseRateTable,
   priceUsage,
+  rateKey,
   type RateTable,
 } from "./pricing";
 import type { SqliteDatabase } from "./sqlite";
@@ -1211,10 +1212,7 @@ export class UsageScanner {
 /** Stable key over priced model rates — ignores fetch timestamps. */
 function rateTableKey(rates: RateTable): string {
   const parts = [...rates.entries()]
-    .map(
-      ([model, rate]) =>
-        `${model}:${rate.inputCostPerToken}:${rate.outputCostPerToken}:${rate.cacheReadCostPerToken}:${rate.cacheCreationCostPerToken}:${rate.cacheCreation1hCostPerToken}`,
-    )
+    .map(([model, rate]) => `${model}:${rateKey(rate)}`)
     .sort();
   let hash = 2166136261;
   for (const part of parts) {

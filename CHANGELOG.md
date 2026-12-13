@@ -32,6 +32,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   count once, under the session that made them.
 - Claude Code 1-hour cache writes are priced at the 1-hour rate instead of the
   5-minute rate.
+- Requests with long prompts are priced at the model's long-context rates,
+  such as Claude Haiku 5.5 above 100k input tokens or GPT-5.5 above 272k.
+  Cached input counts toward the prompt size.
 
 ## [1.4.0] - 2026-11-23
 
