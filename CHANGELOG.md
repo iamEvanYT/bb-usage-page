@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-14
+
 ### Changed
 
 - The Usage page opens with the last numbers it showed and refreshes behind
@@ -149,7 +151,8 @@ No changes since 1.0.1; version bump only.
 - Initial release: Usage dashboard for Claude Code, Codex, and Pi with
   estimated API cost.
 
-[Unreleased]: https://github.com/iamEvanYT/bb-usage-page/compare/v1.4.0...HEAD
+[Unreleased]: https://github.com/iamEvanYT/bb-usage-page/compare/v1.5.0...HEAD
+[1.5.0]: https://github.com/iamEvanYT/bb-usage-page/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/iamEvanYT/bb-usage-page/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/iamEvanYT/bb-usage-page/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/iamEvanYT/bb-usage-page/compare/v1.1.0...v1.2.0
