@@ -24,7 +24,7 @@ import {
   type ProviderPreference,
   type UsagePreferences,
 } from "../../lib/preferences";
-import type { UsageProviderKind } from "../../lib/types";
+import { PROVIDER_ORDER, type UsageProviderKind } from "../../lib/types";
 import { cn } from "../../lib/utils";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
@@ -54,6 +54,7 @@ const PROVIDER_HINT: Record<UsageProviderKind, string> = {
   cursor: "Account usage from cursor.com",
   opencode: "OpenCode's local SQLite database",
   devin: "Devin CLI's local sessions.db",
+  antigravity: "Conversations in ~/.gemini/antigravity and ~/.gemini/antigravity-cli",
 };
 
 export function ProviderSettings() {
@@ -759,7 +760,7 @@ function ProviderListSkeleton() {
       aria-busy
       className="overflow-hidden rounded-lg border border-border bg-card"
     >
-      {Array.from({ length: 6 }, (_, index) => (
+      {Array.from({ length: PROVIDER_ORDER.length }, (_, index) => (
         <li
           key={index}
           className={cn(

@@ -4,7 +4,8 @@ export type UsageProviderKind =
   | "pi"
   | "cursor"
   | "opencode"
-  | "devin";
+  | "devin"
+  | "antigravity";
 export const CURSOR_ACCOUNT_PROJECT_PATH = "\0cursor-account";
 /** Published when a background refresh has newer usage than the page shows. */
 export const USAGE_UPDATED_CHANNEL = "usage-updated";
@@ -232,6 +233,7 @@ export const PROVIDER_ORDER: readonly UsageProviderKind[] = [
   "cursor",
   "opencode",
   "devin",
+  "antigravity",
 ];
 
 export function addTotals(

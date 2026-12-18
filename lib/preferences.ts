@@ -11,6 +11,7 @@ export const DEFAULT_PROVIDER_ENABLED: Record<UsageProviderKind, boolean> = {
   cursor: false,
   opencode: false,
   devin: false,
+  antigravity: false,
 };
 
 export const DEFAULT_CLAUDE_DIRS: readonly string[] = ["~/.claude"];

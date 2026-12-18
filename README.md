@@ -1,7 +1,7 @@
 # Usage
 
 A [bb](https://github.com/get-bb/bb) plugin that shows Claude Code, Codex, Pi,
-Cursor, OpenCode, and Devin usage and estimated API cost — inspired by
+Cursor, OpenCode, Devin, and Antigravity usage and estimated API cost — inspired by
 [t3code](https://github.com/pingdotgg/t3code)'s Usage page.
 
 Requires bb `>= 0.50`. Git installs need `npm` on PATH. Works on macOS, Linux,
@@ -38,7 +38,7 @@ bb usage show [--days 7|30|90] [--force]
   cost, and **Select all**) to choose which machines count
 - Turn providers on or off and drag them into the order you want under bb
   Settings → Plugins → Usage → Providers. Disabled providers are not read at all
-- Provider split (Codex, Claude Code, Pi, Cursor, OpenCode, Devin), daily chart, and model /
+- Provider split (Codex, Claude Code, Pi, Cursor, OpenCode, Devin, Antigravity), daily chart, and model /
   project / threads / day breakdown
 - Threads rank sessions by cost and link to matching bb threads, including archived threads. Other Claude sessions use their saved title when available, with session IDs as a fallback; Cursor remains an account-level row
 - Project rows map to bb projects when possible; personal `env_*` workspaces link to their thread; `~/Documents/Codex/*` chats merge into **Unassociated Codex chats**; unmatched folders stay as their own rows
@@ -50,7 +50,7 @@ bb usage show [--days 7|30|90] [--force]
 
 bb Settings → Plugins → Usage → Providers lists every provider with the data
 it found on each machine, labeled by machine name when there is more than one. Claude Code, Codex, and Pi are on by default; Cursor,
-OpenCode, and Devin start off. Each row has a switch and a drag handle; the handle
+OpenCode, Devin, and Antigravity start off. Each row has a switch and a drag handle; the handle
 also moves with the arrow keys, Home, and End. The Usage page, chart, legend,
 and Day table follow that order. At least one provider has to stay on, and
 **Reset to defaults** restores the original order and switches.
@@ -105,6 +105,7 @@ selected.
 | Cursor       | Cursor dashboard API using local desktop auth             | Cursor-reported cents         |
 | OpenCode     | `~/.local/share/opencode/opencode*.db` (or `XDG_DATA_HOME`) | Reported `cost`, else LiteLLM rates |
 | Devin        | `~/.local/share/devin/cli/sessions.db` (`%APPDATA%\devin\cli` on Windows) | LiteLLM model rates |
+| Antigravity  | `~/.gemini/antigravity/conversations/*.db`, `~/.gemini/antigravity-cli/conversations/*.db` | LiteLLM model rates |
 
 Cursor support is opt-in; turn it on in the Providers list. It reads the
 Cursor desktop `state.vscdb` database in read-only mode and derives a
@@ -124,6 +125,14 @@ compaction re-saves are not billed again. Devin model names drop their effort
 suffix before pricing and keep `-priority` (`gpt-5-5-high-priority` becomes
 `gpt-5.5-priority`), which is priced at LiteLLM's priority-tier rates. Internal models such
 as `swe-2` and `compactor` have no public rate and show as unpriced tokens.
+
+Antigravity App and Antigravity CLI conversations are read from their SQLite
+conversation databases (`~/.gemini/antigravity/conversations/*.db` and
+`~/.gemini/antigravity-cli/conversations/*.db`) in read-only mode, with session
+titles read from `conversation_summaries.db`. Effort and thinking suffixes are
+stripped before pricing (`gemini-4-neon-high` becomes `gemini-4-neon`), and
+each API attempt is counted once by response id. Internal preview models without
+a public rate show as unpriced tokens.
 
 ## On-disk cache
 

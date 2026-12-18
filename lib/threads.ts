@@ -13,6 +13,8 @@ const PROVIDERS: Record<string, UsageProviderKind> = {
   opencode2: "opencode",
   opencode: "opencode",
   devin: "devin",
+  "acp-antigravity": "antigravity",
+  antigravity: "antigravity",
 };
 
 export function applyThreadCatalog(

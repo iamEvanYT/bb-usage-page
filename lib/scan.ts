@@ -3,6 +3,16 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeReadline from "node:readline";
+import {
+  listAntigravityConversations,
+  readAntigravityConversation,
+  readAntigravitySummaries,
+  resolveAntigravitySources,
+  statAntigravityConversation,
+  type AntigravityConversationFile,
+  type AntigravitySources,
+  type AntigravitySummary,
+} from "./antigravity";
 import { defaultCursorDatabasePath, readCursorAuth } from "./cursor-auth";
 import { fetchCursorUsage } from "./cursor-api";
 import { DatabaseReads } from "./database-reads";
@@ -289,21 +299,31 @@ function dedupeAcrossFiles(records: readonly UsageRecord[]): UsageRecord[] {
       continue;
     }
     // Claude Code forks copy the parent's lines under the fork's sessionId, and
-    // message/request ids are globally unique, so dedupe across sessions and
-    // keep the original copy.
+    // Antigravity response ids are globally unique across sessions, so dedupe
+    // across sessions and keep the original copy deterministically.
     const key =
-      record.provider === "claude"
-        ? `claude\0${record.dedupeKey}`
+      record.provider === "claude" || record.provider === "antigravity"
+        ? `${record.provider}\0${record.dedupeKey}`
         : `${record.provider}\0${record.sessionId}\0${record.dedupeKey}`;
     const existing = seen.get(key);
     if (existing === undefined) {
       seen.set(key, out.length);
       out.push(record);
-    } else if (out[existing].forkCopy && !record.forkCopy) {
+    } else if (prefersDuplicate(record, out[existing])) {
       out[existing] = record;
     }
   }
   return out;
+}
+
+function prefersDuplicate(candidate: UsageRecord, current: UsageRecord): boolean {
+  if (current.forkCopy && !candidate.forkCopy) return true;
+  if (!current.forkCopy && candidate.forkCopy) return false;
+  if (candidate.provider !== "antigravity") return false;
+  if (candidate.timestampMs !== current.timestampMs) {
+    return candidate.timestampMs < current.timestampMs;
+  }
+  return candidate.sessionId < current.sessionId;
 }
 
 function windowStartMs(sinceDay: string): number {
@@ -367,12 +387,13 @@ export async function reportSources(options: {
   const cursorPath = options.cursor
     ? expandHome(options.cursor.databasePath.trim() || defaultCursorDatabasePath())
     : null;
-  const [claude, codex, pi, opencode, devin, cursorFound, claudeDirs] = await Promise.all([
+  const [claude, codex, pi, opencode, devin, antigravity, cursorFound, claudeDirs] = await Promise.all([
     resolveClaudeDirs(options.claudeDirs),
     resolveCodexDirs(),
     resolvePiDirs(),
     resolveOpenCodeDatabases(),
     resolveDevinDatabases(),
+    resolveAntigravitySources(),
     cursorPath ? pathExists(cursorPath) : false,
     Promise.all(
       options.claudeDirs.map(async (path) => ({
@@ -392,6 +413,7 @@ export async function reportSources(options: {
       cursor: cursorFound && cursorPath ? display([cursorPath]) : [],
       opencode: display(opencode.map((database) => database.path)),
       devin: display(devin.map((database) => database.path)),
+      antigravity: display(antigravity.conversationDirs),
     },
     claudeDirs,
   };
@@ -412,6 +434,10 @@ export class UsageScanner {
   private readonly scanCachePath: string;
   private readonly baseCachePath: string;
   private baseScan: BaseScan | null = null;
+  private antigravitySummaries: {
+    statKey: string;
+    map: Map<string, AntigravitySummary>;
+  } | null = null;
   private readonly databases: DatabaseReads;
   private persistTimer: ReturnType<typeof setTimeout> | null = null;
   private loadPromise: Promise<void> | null = null;
@@ -545,6 +571,7 @@ export class UsageScanner {
     this.fileCacheDirty = false;
     this.baseScan = null;
     this.baseCacheDirty = false;
+    this.antigravitySummaries = null;
     await Promise.all([
       NodeFSP.unlink(this.scanCachePath).catch(() => undefined),
       NodeFSP.unlink(this.baseCachePath).catch(() => undefined),
@@ -624,6 +651,34 @@ export class UsageScanner {
     return this.ratesContentKey;
   }
 
+  /**
+   * Restored/copied transcripts can have stale mtimes. Find cached paths under
+   * `roots` whose parsed records still land in the window so callers can
+   * re-stat them without resurrecting deletions.
+   */
+  private cachedRestoredPaths(
+    roots: readonly string[],
+    alreadyFound: ReadonlySet<string>,
+    sinceDay: string,
+    untilDay: string,
+    timeZone: string,
+    provider?: UsageProviderKind,
+  ): string[] {
+    const paths: string[] = [];
+    for (const [path, entry] of this.fileCache) {
+      if (alreadyFound.has(path)) continue;
+      if (provider && entry.provider !== provider) continue;
+      if (!roots.some((root) => isPathWithin(path, root))) continue;
+      const inWindow = entry.records.some((record) => {
+        if (isIgnoredUsageModel(record.model)) return false;
+        const day = dayInTimeZone(record.timestampMs, timeZone);
+        return day >= sinceDay && day <= untilDay;
+      });
+      if (inWindow) paths.push(path);
+    }
+    return paths;
+  }
+
   private async collectFiles(
     roots: readonly string[],
     sinceMs: number,
@@ -640,21 +695,15 @@ export class UsageScanner {
       for (const file of files) byPath.set(file.path, file);
     }
 
-    // Restored/copied transcripts can have stale mtimes. Re-check cached files
-    // whose parsed records land in the window, but never resurrect a deletion.
+    const candidates = this.cachedRestoredPaths(
+      roots,
+      new Set(byPath.keys()),
+      sinceDay,
+      untilDay,
+      timeZone,
+    );
     const restored = await Promise.all(
-      [...this.fileCache].map(async ([path, entry]) => {
-        if (byPath.has(path)) return null;
-        if (!roots.some((root) => isPathWithin(path, root))) {
-          return null;
-        }
-        const inWindow = entry.records.some((record) => {
-          if (isIgnoredUsageModel(record.model)) return false;
-          const day = dayInTimeZone(record.timestampMs, timeZone);
-          return day >= sinceDay && day <= untilDay;
-        });
-        if (!inWindow) return null;
-
+      candidates.map(async (path) => {
         try {
           const stats = await NodeFSP.stat(path);
           if (!stats.isFile()) return null;
@@ -674,6 +723,149 @@ export class UsageScanner {
     }
 
     return { files: [...byPath.values()], roots: [...roots] };
+  }
+
+  private async collectAntigravityFiles(
+    roots: readonly string[],
+    sinceMs: number,
+    sinceDay: string,
+    untilDay: string,
+    timeZone: string,
+  ): Promise<{ files: AntigravityConversationFile[]; roots: string[] }> {
+    if (roots.length === 0) return { files: [], roots: [] };
+    const byPath = new Map<string, AntigravityConversationFile>();
+    const listed = await Promise.all(
+      roots.map((root) => listAntigravityConversations(root, sinceMs)),
+    );
+    for (const files of listed) {
+      for (const file of files) byPath.set(file.path, file);
+    }
+
+    const candidates = this.cachedRestoredPaths(
+      roots,
+      new Set(byPath.keys()),
+      sinceDay,
+      untilDay,
+      timeZone,
+      "antigravity",
+    );
+    const restored = await Promise.all(candidates.map(statAntigravityConversation));
+    for (const file of restored) {
+      if (file) byPath.set(file.path, file);
+    }
+
+    return { files: [...byPath.values()], roots: [...roots] };
+  }
+
+  private async loadAntigravitySummaries(
+    summaryDatabases: readonly SqliteDatabase[],
+  ): Promise<Map<string, AntigravitySummary>> {
+    if (summaryDatabases.length === 0) return new Map();
+    const statKey = fingerprintFiles(summaryDatabases.flatMap((db) => db.stat));
+    if (this.antigravitySummaries?.statKey === statKey) {
+      return this.antigravitySummaries.map;
+    }
+    const { summaries, complete } = await readAntigravitySummaries(summaryDatabases);
+    if (complete) this.antigravitySummaries = { statKey, map: summaries };
+    return summaries;
+  }
+
+  private async recordsForAntigravity(
+    files: readonly AntigravityConversationFile[],
+    summaryDatabases: readonly SqliteDatabase[],
+    sinceDay: string,
+    untilDay: string,
+    timeZone: string,
+  ): Promise<{
+    records: UsageRecord[];
+    source: UsageSource;
+    stats: FileScanStats;
+  }> {
+    const records: UsageRecord[] = [];
+    const sessions = new Set<string>();
+    const messages: string[] = [];
+    const stats: FileScanStats = {
+      fileHits: 0,
+      fileMisses: 0,
+      filesParsed: 0,
+    };
+    let skippedFiles = 0;
+
+    const summaries =
+      files.length > 0
+        ? await this.loadAntigravitySummaries(summaryDatabases)
+        : new Map<string, AntigravitySummary>();
+
+    for (const file of files) {
+      const cached = this.fileCache.get(file.path);
+      let fileRecords: UsageRecord[];
+      if (
+        cached &&
+        cached.size === file.size &&
+        cached.mtimeMs === file.mtimeMs &&
+        cached.ctimeMs === file.ctimeMs &&
+        cached.provider === "antigravity"
+      ) {
+        fileRecords = cached.records;
+        stats.fileHits += 1;
+      } else {
+        stats.fileMisses += 1;
+        const parsed = await readAntigravityConversation(file.path);
+        if (!parsed.ok) {
+          skippedFiles += 1;
+          messages.push(parsed.message);
+          continue;
+        }
+        fileRecords = dedupeWithinFile(parsed.records).filter(
+          (record) => !isIgnoredUsageModel(record.model),
+        );
+        this.fileCache.set(file.path, {
+          size: file.size,
+          mtimeMs: file.mtimeMs,
+          ctimeMs: file.ctimeMs,
+          provider: "antigravity",
+          records: fileRecords,
+        });
+        this.fileCacheDirty = true;
+        stats.filesParsed += 1;
+      }
+
+      for (const record of fileRecords) {
+        if (isIgnoredUsageModel(record.model)) continue;
+        const day = dayInTimeZone(record.timestampMs, timeZone);
+        if (day < sinceDay || day > untilDay) continue;
+        const summary = summaries.get(record.sessionId);
+        const sessionTitle = summary?.title || record.sessionTitle || "";
+        const projectPath = record.projectPath || summary?.projectPath || "";
+        records.push(
+          sessionTitle === (record.sessionTitle ?? "") && projectPath === record.projectPath
+            ? record
+            : { ...record, sessionTitle, projectPath },
+        );
+        if (record.sessionId) sessions.add(record.sessionId);
+      }
+    }
+
+    return {
+      records,
+      stats,
+      source: {
+        provider: "antigravity",
+        path: "(pending)",
+        status:
+          files.length === 0
+            ? "missing"
+            : skippedFiles === 0
+              ? "ok"
+              : skippedFiles === files.length
+                ? "failed"
+                : "partial",
+        scannedFiles: files.length - skippedFiles,
+        skippedFiles,
+        distinctSessions: sessions.size,
+        message: messages.length > 0 ? messages.join(" ") : null,
+      },
+    };
   }
 
   private async recordsForFiles(
@@ -909,7 +1101,7 @@ export class UsageScanner {
 
   /** A transient database read failure must not stick until its files change. */
   private databasesReadable(base: BaseScan): boolean {
-    return (["opencode", "devin"] as const).every((provider) => {
+    return (["opencode", "devin", "antigravity"] as const).every((provider) => {
       const source = base.sources.find((entry) => entry.provider === provider);
       return (
         source !== undefined &&
@@ -984,16 +1176,23 @@ export class UsageScanner {
     const enabled = new Set(input.providers ?? PROVIDER_ORDER);
     const when = <T,>(provider: UsageProviderKind, resolve: () => Promise<T[]>) =>
       enabled.has(provider) ? resolve() : Promise.resolve([] as T[]);
-    const [claudeDirs, codexDirs, piDirs, openCodeDatabases, devinDatabases] =
+    const emptyAntigravity: AntigravitySources = {
+      conversationDirs: [],
+      summaryDatabases: [],
+    };
+    const [claudeDirs, codexDirs, piDirs, openCodeDatabases, devinDatabases, antigravitySources] =
       await Promise.all([
         when("claude", () => resolveClaudeDirs(input.claudeDirs)),
         when("codex", resolveCodexDirs),
         when("pi", resolvePiDirs),
         when("opencode", () => resolveOpenCodeDatabases()),
         when("devin", () => resolveDevinDatabases()),
+        enabled.has("antigravity")
+          ? resolveAntigravitySources()
+          : Promise.resolve(emptyAntigravity),
       ]);
 
-    const [claudeFiles, codexFiles, piFiles] = await Promise.all([
+    const [claudeFiles, codexFiles, piFiles, antigravityFiles] = await Promise.all([
       this.collectFiles(
         claudeDirs,
         sinceMs,
@@ -1015,16 +1214,29 @@ export class UsageScanner {
         cover.untilDay,
         cover.timeZone,
       ),
+      this.collectAntigravityFiles(
+        antigravitySources.conversationDirs,
+        sinceMs,
+        cover.sinceDay,
+        cover.untilDay,
+        cover.timeZone,
+      ),
     ]);
 
     const allFiles = [
       ...claudeFiles.files,
       ...codexFiles.files,
       ...piFiles.files,
+      ...antigravityFiles.files,
     ];
-    // OpenCode and Devin keep usage in SQLite; db + WAL stats stand in for files.
+    // OpenCode, Devin, and Antigravity keep usage in SQLite; db + WAL stats
+    // stand in for files so live WAL writes invalidate the base cache.
     const fingerprint = fingerprintFiles([
-      ...allFiles,
+      ...claudeFiles.files,
+      ...codexFiles.files,
+      ...piFiles.files,
+      ...antigravityFiles.files.flatMap((file) => file.stat),
+      ...antigravitySources.summaryDatabases.flatMap((database) => database.stat),
       ...openCodeDatabases.flatMap((database) => database.stat),
       ...devinDatabases.flatMap((database) => database.stat),
     ]);
@@ -1056,7 +1268,7 @@ export class UsageScanner {
           )
         : undefined;
 
-    const [claude, codex, pi, cursor, openCode, devin] = await Promise.all([
+    const [claude, codex, pi, cursor, openCode, devin, antigravity] = await Promise.all([
       this.recordsForFiles(
         "claude",
         claudeFiles.files,
@@ -1106,16 +1318,25 @@ export class UsageScanner {
         cover.untilDay,
         cover.timeZone,
       ),
+      this.recordsForAntigravity(
+        antigravityFiles.files,
+        antigravitySources.summaryDatabases,
+        cover.sinceDay,
+        cover.untilDay,
+        cover.timeZone,
+      ),
     ]);
 
     finalizeSource(claude.source, claudeDirs);
     finalizeSource(codex.source, codexDirs);
     finalizeSource(pi.source, piDirs);
+    finalizeSource(antigravity.source, antigravitySources.conversationDirs);
 
     const walkedRoots = [
       ...claudeFiles.roots,
       ...codexFiles.roots,
       ...piFiles.roots,
+      ...antigravityFiles.roots,
     ];
     const livePaths = new Set(allFiles.map((file) => file.path));
     const retentionCutoffMs =
@@ -1128,13 +1349,20 @@ export class UsageScanner {
     if (removed > 0) this.fileCacheDirty = true;
 
     const fileHits =
-      claude.stats.fileHits + codex.stats.fileHits + pi.stats.fileHits;
+      claude.stats.fileHits +
+      codex.stats.fileHits +
+      pi.stats.fileHits +
+      antigravity.stats.fileHits;
     const fileMisses =
-      claude.stats.fileMisses + codex.stats.fileMisses + pi.stats.fileMisses;
+      claude.stats.fileMisses +
+      codex.stats.fileMisses +
+      pi.stats.fileMisses +
+      antigravity.stats.fileMisses;
     const filesParsed =
       claude.stats.filesParsed +
       codex.stats.filesParsed +
-      pi.stats.filesParsed;
+      pi.stats.filesParsed +
+      antigravity.stats.filesParsed;
 
     const allRecords = dedupeAcrossFiles([
       ...claude.records,
@@ -1143,6 +1371,7 @@ export class UsageScanner {
       ...cursor.records,
       ...openCode.records,
       ...devin.records,
+      ...antigravity.records,
     ]);
     const { buckets, sessionsByDay } = aggregateBuckets(
       allRecords,
@@ -1185,6 +1414,7 @@ export class UsageScanner {
         cursor.source,
         openCode.source,
         devin.source,
+        antigravity.source,
       ],
       pricing,
       sessionsByDay,

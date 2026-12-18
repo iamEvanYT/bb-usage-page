@@ -7,6 +7,7 @@ export const PROVIDER_LABEL: Record<UsageProviderKind, string> = {
   cursor: "Cursor",
   opencode: "OpenCode",
   devin: "Devin",
+  antigravity: "Antigravity",
 };
 
 export const PROVIDER_COLOR: Record<UsageProviderKind, string> = {
@@ -16,6 +17,7 @@ export const PROVIDER_COLOR: Record<UsageProviderKind, string> = {
   cursor: "var(--usage-cursor, #8b5cf6)",
   opencode: "var(--usage-opencode, #64748b)",
   devin: "var(--usage-devin, #38bdf8)",
+  antigravity: "var(--usage-antigravity, #60a5fa)",
 };
 
 export function ProviderMark({
@@ -108,6 +110,21 @@ export function ProviderMark({
           d="M384 416H128V96H384V416ZM320 160H192V352H320V160Z"
           fill={PROVIDER_COLOR.opencode}
         />
+      </svg>
+    );
+  }
+
+  if (provider === "antigravity") {
+    return (
+      <svg
+        xmlns="http://www.w3.org/2000/svg"
+        viewBox="0 0 16 16"
+        className={className}
+        aria-hidden
+        fill="currentColor"
+        style={{ color: PROVIDER_COLOR.antigravity }}
+      >
+        <path d="M14.1452 14.6818C14.9937 15.3182 16.2664 14.894 15.0997 13.7273C11.5998 10.3333 12.3421 1 7.99366 1C3.64518 1 4.3876 10.3333 0.887603 13.7273C-0.385123 15 0.993664 15.3182 1.84215 14.6818C5.13002 12.4545 4.9179 8.5303 7.99366 8.5303C11.0694 8.5303 10.8573 12.4545 14.1452 14.6818Z" />
       </svg>
     );
   }

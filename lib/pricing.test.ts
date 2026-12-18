@@ -98,3 +98,28 @@ test("priority rates have their own long-context tiers", () => {
   assert.equal(cost(table, "gpt-model-priority", { uncachedInputTokens: 272_000 }), 272_000 * 3);
   assert.equal(cost(table, "gpt-model-priority", { uncachedInputTokens: 300_000 }), 300_000 * 6);
 });
+
+test("bare Gemini models fall back to canonical gemini/ rates when reseller aliases conflict", () => {
+  const table = parseRateTable({
+    "gemini/gemini-4-carbon": {
+      input_cost_per_token: 4,
+      output_cost_per_token: 20,
+      cache_read_input_token_cost: 0.2,
+    },
+    "gmi/google/gemini-4-carbon": {
+      input_cost_per_token: 2,
+      output_cost_per_token: 10,
+      cache_read_input_token_cost: 0.1,
+    },
+    "databricks/gemini-4-carbon": {
+      input_cost_per_token: 5,
+      output_cost_per_token: 25,
+      cache_read_input_token_cost: 0.25,
+    },
+  });
+
+  // Bare `gemini-4-carbon` uses Google's canonical `gemini/` rate, while a
+  // provider-qualified name keeps its own rate.
+  assert.equal(cost(table, "gemini-4-carbon", { uncachedInputTokens: 10, cachedInputTokens: 100, outputTokens: 2 }), 10 * 4 + 100 * 0.2 + 2 * 20);
+  assert.equal(cost(table, "databricks/gemini-4-carbon", { uncachedInputTokens: 10, outputTokens: 1 }), 10 * 5 + 25);
+});

@@ -9,7 +9,7 @@ import { mergeSummary } from "./summary";
 
 test("preferences keep a full, ordered, deduplicated provider list", () => {
   const defaults = normalizePreferences(undefined);
-  assert.deepEqual(defaults.providers.map((p) => p.id), ["codex", "claude", "pi", "cursor", "opencode", "devin"]);
+  assert.deepEqual(defaults.providers.map((p) => p.id), ["codex", "claude", "pi", "cursor", "opencode", "devin", "antigravity"]);
   assert.deepEqual(enabledProviders(defaults), ["codex", "claude", "pi"]);
   assert.equal(defaults.cursorDatabasePath, "");
   assert.deepEqual(defaults.claudeDirs, ["~/.claude"]);
@@ -31,6 +31,7 @@ test("preferences keep a full, ordered, deduplicated provider list", () => {
     { id: "cursor", enabled: false },
     { id: "opencode", enabled: false },
     { id: "devin", enabled: false },
+    { id: "antigravity", enabled: false },
   ]);
   assert.equal(stored.cursorDatabasePath, "~/state.vscdb");
   assert.deepEqual(stored.claudeDirs, ["~/.claude"]);

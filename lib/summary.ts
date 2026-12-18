@@ -292,6 +292,7 @@ export function mergeSummary(summary: UsageSummary): MergedUsage {
         cursor: emptyProvider(),
         opencode: emptyProvider(),
         devin: emptyProvider(),
+        antigravity: emptyProvider(),
       },
     };
     day.costUsd += bucket.costUsd;

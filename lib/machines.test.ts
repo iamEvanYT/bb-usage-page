@@ -73,7 +73,7 @@ test("offline machines fall back to their last scan, persisted across restarts",
 });
 
 test("source reports are labeled per machine and unreachable machines are flagged", () => {
-  const empty = { claude: [], codex: [], pi: [], cursor: [], opencode: [], devin: [] };
+  const empty = { claude: [], codex: [], pi: [], cursor: [], opencode: [], devin: [], antigravity: [] };
   const merged = mergeSourceReports(["~/.claude", "~/.claude-work"], [
     {
       machine: { id: "mac", name: "Mac", local: true, connected: true },

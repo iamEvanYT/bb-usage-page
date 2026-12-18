@@ -159,7 +159,17 @@ export function lookupRate(table: RateTable, model: string): ModelRate | null {
   if (full.length === 0 || UNPRICEABLE_MODELS.has(normalized)) {
     return null;
   }
-  return table.get(full) ?? table.get(normalized) ?? null;
+  return (
+    table.get(full) ??
+    table.get(normalized) ??
+    // LiteLLM lists several Gemini 4 models only under provider-prefixed keys,
+    // where third-party resellers have differing rates and block the bare alias.
+    // Fall back to Google's canonical `gemini/<model>` entry for bare Gemini names.
+    (full === normalized && normalized.startsWith("gemini-")
+      ? table.get(`gemini/${normalized}`)
+      : undefined) ??
+    null
+  );
 }
 
 function validTotals(totals: UsageTokenTotals): boolean {

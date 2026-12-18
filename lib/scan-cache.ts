@@ -25,9 +25,10 @@ export const USAGE_SCAN_CACHE_VERSION = 8 as const;
 /**
  * v4: homogeneous pricing-source buckets; v5: include projectPath;
  * v6: Cursor; v7: Cursor auth path; v8: OpenCode; v9: per-session buckets and titles;
- * v14: Claude fork dedupe and 1-hour cache-write pricing.
+ * v14: Claude fork dedupe and 1-hour cache-write pricing;
+ * v15: Antigravity App + CLI and canonical Gemini pricing lookup.
  */
-export const USAGE_BASE_CACHE_VERSION = 14 as const;
+export const USAGE_BASE_CACHE_VERSION = 15 as const;
 
 export interface CachedFile {
   size: number;
@@ -149,13 +150,7 @@ export function decodeScanCache(document: unknown): ScanCache {
     ) {
       continue;
     }
-    if (
-      entry.p !== "claude" &&
-      entry.p !== "codex" &&
-      entry.p !== "pi" &&
-      entry.p !== "cursor" &&
-      entry.p !== "opencode"
-    ) {
+    if (!isProvider(entry.p)) {
       continue;
     }
     if (!Array.isArray(entry.r)) continue;
@@ -457,7 +452,8 @@ function isProvider(value: unknown): value is UsageProviderKind {
     value === "pi" ||
     value === "cursor" ||
     value === "opencode" ||
-    value === "devin"
+    value === "devin" ||
+    value === "antigravity"
   );
 }
 

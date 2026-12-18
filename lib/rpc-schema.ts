@@ -17,6 +17,7 @@ export const providerKind = z.enum([
   "cursor",
   "opencode",
   "devin",
+  "antigravity",
 ]) satisfies z.ZodType<UsageProviderKind>;
 
 export const usagePreferencesSchema = z
@@ -187,6 +188,7 @@ export const mergedUsageSchema = z.object({
         cursor: providerAmount,
         opencode: providerAmount,
         devin: providerAmount,
+        antigravity: providerAmount,
       }).strict(),
     }).strict(),
   ),
