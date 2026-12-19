@@ -3,6 +3,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeReadline from "node:readline";
+import * as NodeZlib from "node:zlib";
 import {
   listAntigravityConversations,
   readAntigravityConversation,
@@ -165,6 +166,59 @@ async function pathExists(path: string): Promise<boolean> {
   }
 }
 
+async function existingPaths(paths: readonly string[]): Promise<string[]> {
+  const checks = await Promise.all(paths.map(pathExists));
+  return paths.filter((_, index) => checks[index]);
+}
+
+const TRANSCRIPT_EXTENSIONS = [".jsonl", ".jsonl.zst"] as const;
+
+function isTranscriptFile(name: string): boolean {
+  return TRANSCRIPT_EXTENSIONS.some((ext) => name.endsWith(ext));
+}
+
+function transcriptSessionIdFallback(filePath: string): string {
+  const base = NodePath.basename(filePath);
+  for (const ext of TRANSCRIPT_EXTENSIONS) {
+    if (base.endsWith(ext)) return base.slice(0, -ext.length);
+  }
+  return base;
+}
+
+interface TranscriptLineReader {
+  lines: NodeReadline.Interface;
+  close(): void;
+}
+
+function openTranscriptLines(filePath: string): TranscriptLineReader | null {
+  const compressed = filePath.endsWith(".jsonl.zst");
+  if (compressed && typeof NodeZlib.createZstdDecompress !== "function") {
+    return null;
+  }
+  const fileStream = NodeFS.createReadStream(
+    filePath,
+    compressed ? undefined : { encoding: "utf8" },
+  );
+  const decompressor = compressed ? NodeZlib.createZstdDecompress() : null;
+  if (decompressor) {
+    fileStream.on("error", (error) => decompressor.destroy(error));
+    fileStream.pipe(decompressor);
+    decompressor.setEncoding("utf8");
+  }
+  const lines = NodeReadline.createInterface({
+    input: decompressor ?? fileStream,
+    crlfDelay: Infinity,
+  });
+  return {
+    lines,
+    close() {
+      lines.close();
+      decompressor?.destroy();
+      fileStream.destroy();
+    },
+  };
+}
+
 async function listTranscriptFiles(
   root: string,
   sinceMs: number,
@@ -184,7 +238,7 @@ async function listTranscriptFiles(
         subdirs.push(child);
         continue;
       }
-      if (!entry.name.endsWith(".jsonl")) continue;
+      if (!isTranscriptFile(entry.name)) continue;
       try {
         const stats = await NodeFSP.stat(child);
         // Copies/restores can preserve mtime, but their ctime still identifies
@@ -216,18 +270,16 @@ async function readTranscriptRecords(
 ): Promise<UsageRecord[] | null> {
   const records: UsageRecord[] = [];
   const codexState = initialCodexScanState();
-  const sessionIdFallback = NodePath.basename(filePath, ".jsonl");
+  const sessionIdFallback = transcriptSessionIdFallback(filePath);
   let projectPath = inferProjectPathFromTranscriptPath(filePath);
   let sawTranscriptCwd = false;
   const sessionTitles = new Map<string, { custom?: string; ai?: string }>();
-
+  let reader: TranscriptLineReader | null = null;
   try {
-    const lines = NodeReadline.createInterface({
-      input: NodeFS.createReadStream(filePath, { encoding: "utf8" }),
-      crlfDelay: Infinity,
-    });
+    reader = openTranscriptLines(filePath);
+    if (!reader) return null;
 
-    for await (const line of lines) {
+    for await (const line of reader.lines) {
       if (provider === "claude" && (line.includes('"custom-title"') || line.includes('"ai-title"'))) {
         try {
           const meta = JSON.parse(line);
@@ -272,6 +324,8 @@ async function readTranscriptRecords(
     }));
   } catch {
     return null;
+  } finally {
+    reader?.close();
   }
 }
 
@@ -355,20 +409,17 @@ async function resolveCodexDirs(): Promise<string[]> {
   const home = process.env.CODEX_HOME?.trim()
     ? expandHome(process.env.CODEX_HOME.trim())
     : NodePath.join(NodeOS.homedir(), ".codex");
-  const sessions = NodePath.join(home, "sessions");
-  return (await pathExists(sessions)) ? [sessions] : [];
+  return existingPaths([
+    NodePath.join(home, "sessions"),
+    NodePath.join(home, "archived_sessions"),
+  ]);
 }
 
 async function resolvePiDirs(): Promise<string[]> {
-  const dirs = [
+  return existingPaths([
     NodePath.join(NodeOS.homedir(), ".bb", "pi-bridge-sessions"),
     NodePath.join(NodeOS.homedir(), ".pi", "agent", "sessions"),
-  ];
-  const existing: string[] = [];
-  for (const dir of dirs) {
-    if (await pathExists(dir)) existing.push(dir);
-  }
-  return existing;
+  ]);
 }
 
 /** Where this machine's provider data was found, for the settings page. */

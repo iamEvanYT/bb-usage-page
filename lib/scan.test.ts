@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
-import { appendFile, mkdir, mkdtemp, rm, utimes } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import { zstdCompressSync } from "node:zlib";
 import { makeWindow } from "./format";
 import { LITELLM_RATES_URL } from "./pricing";
-import { UsageScanner, type ScanOptions } from "./scan";
+import { reportSources, UsageScanner, type ScanOptions } from "./scan";
 import { pruneScanCache, type ScanCache } from "./scan-cache";
 import { summarizeScan } from "./summary";
 
@@ -443,4 +444,104 @@ test("Claude fork copies count once under the original session, with 1-hour cach
   const cached = await readSummary(new UsageScanner({ dataDir }), window);
   assert.equal(cached.stats.filesParsed, 0);
   assert.deepEqual(cached.merged.threads, first.merged.threads);
+});
+
+test("Codex scans zstd rollouts and archived_sessions, skipping corrupt archives cleanly", async (t) => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "usage-codex-zst-test-"));
+  const codexHome = process.env.CODEX_HOME;
+  delete process.env.CODEX_HOME;
+  t.after(async () => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    if (codexHome !== undefined) process.env.CODEX_HOME = codexHome;
+    await rm(home, { recursive: true, force: true });
+  });
+  t.mock.method(os, "homedir", () => home);
+  syncBuiltinESMExports();
+  t.mock.method(globalThis, "fetch", async () => Response.json({
+    "test-model": { input_cost_per_token: 0.01, output_cost_per_token: 0.02 },
+  }));
+
+  const now = new Date("2026-12-19T12:00:00Z");
+  let clock = now.getTime();
+  t.mock.method(Date, "now", () => clock);
+  const rollout = (sessionId: string, timestamp: string, inputTokens: number, outputTokens: number) =>
+    [
+      { timestamp, type: "session_meta", payload: { id: sessionId } },
+      { timestamp, type: "turn_context", payload: { model: "test-model", cwd: path.join(home, "app") } },
+      {
+        timestamp,
+        type: "event_msg",
+        payload: {
+          type: "token_count",
+          info: {
+            last_token_usage: {
+              input_tokens: inputTokens,
+              cached_input_tokens: 0,
+              output_tokens: outputTokens,
+            },
+          },
+        },
+      },
+    ].map((entry) => JSON.stringify(entry)).join("\n") + "\n";
+
+  const sessionsDir = path.join(home, ".codex", "sessions", "2026", "10", "04");
+  const archivedDir = path.join(home, ".codex", "archived_sessions");
+  await mkdir(sessionsDir, { recursive: true });
+  await mkdir(archivedDir, { recursive: true });
+
+  // Uncompressed active session ($0.14)
+  await writeFile(
+    path.join(sessionsDir, "rollout-active.jsonl"),
+    rollout("active", "2026-12-18T12:00:00Z", 10, 2),
+  );
+  // Zstd-compressed older session in sessions/ ($0.28)
+  await writeFile(
+    path.join(sessionsDir, "rollout-older.jsonl.zst"),
+    zstdCompressSync(Buffer.from(rollout("older", "2026-10-04T12:00:00Z", 20, 4))),
+  );
+  // Zstd-compressed session in archived_sessions/ ($0.42)
+  await writeFile(
+    path.join(archivedDir, "rollout-archived.jsonl.zst"),
+    zstdCompressSync(Buffer.from(rollout("archived", "2026-10-15T12:00:00Z", 30, 6))),
+  );
+  // Corrupt archive must be skipped without aborting the scan.
+  await writeFile(
+    path.join(archivedDir, "rollout-corrupt.jsonl.zst"),
+    Buffer.from("not a zstd frame"),
+  );
+
+  const detected = await reportSources({ claudeDirs: [], cursor: null });
+  assert.deepEqual(detected.detected.codex, [
+    path.join("~", ".codex", "sessions"),
+    path.join("~", ".codex", "archived_sessions"),
+  ]);
+
+  const dataDir = path.join(home, "cache");
+  const window = { ...makeWindow(90, now, "UTC"), cursor: { enabled: false }, providers: ["codex" as const] };
+  const scanner = new UsageScanner({ dataDir });
+  const first = await readSummary(scanner, window);
+  assert.ok(Math.abs(first.merged.costUsd - 0.84) < 1e-9);
+  assert.deepEqual(
+    first.merged.threads.map((row) => row.sessionId).sort(),
+    ["active", "archived", "older"],
+  );
+  const codexSource = first.merged.sources.find((source) => source.provider === "codex");
+  assert.equal(codexSource?.status, "partial");
+  assert.equal(codexSource?.scannedFiles, 3);
+  assert.equal(codexSource?.skippedFiles, 1);
+
+  await scanner.flush();
+  // Remove corrupt file and expire the hot base TTL so the restarted scanner
+  // walks disk again and reuses the persisted parse cache for all 3 valid files.
+  await rm(path.join(archivedDir, "rollout-corrupt.jsonl.zst"));
+  clock += 16_000;
+  const restarted = new UsageScanner({ dataDir });
+  const cached = await readSummary(restarted, window);
+  assert.equal(cached.stats.summaryHit, false);
+  assert.equal(cached.stats.filesParsed, 0);
+  assert.equal(cached.stats.fileHits, 3);
+  assert.equal(cached.merged.sources.find((source) => source.provider === "codex")?.status, "ok");
+  assert.ok(Math.abs(cached.merged.costUsd - 0.84) < 1e-9);
+  await restarted.flush();
 });

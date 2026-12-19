@@ -99,7 +99,7 @@ selected.
 
 | Provider     | Transcripts                                               | Cost                          |
 | ------------ | --------------------------------------------------------- | ----------------------------- |
-| Codex        | `~/.codex/sessions/**/*.jsonl` (or `CODEX_HOME`)          | LiteLLM model rates           |
+| Codex        | `~/.codex/sessions` and `~/.codex/archived_sessions` (`.jsonl`, `.jsonl.zst`, or `CODEX_HOME`) | LiteLLM model rates |
 | Claude Code  | `<dir>/projects/**/*.jsonl` for each configured directory (default `~/.claude`) | Transcript `costUSD` or rates |
 | Pi           | `~/.bb/pi-bridge-sessions`, `~/.pi/agent/sessions`        | `message.usage.cost.total`    |
 | Cursor       | Cursor dashboard API using local desktop auth             | Cursor-reported cents         |

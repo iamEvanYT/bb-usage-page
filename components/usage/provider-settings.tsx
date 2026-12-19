@@ -49,7 +49,7 @@ const RUBBER_BAND = 0.2;
 
 const PROVIDER_HINT: Record<UsageProviderKind, string> = {
   claude: "Transcripts in each directory's projects folder",
-  codex: "Sessions in ~/.codex/sessions",
+  codex: "Sessions in ~/.codex/sessions and archived_sessions",
   pi: "Sessions in ~/.pi and bb's Pi bridge",
   cursor: "Account usage from cursor.com",
   opencode: "OpenCode's local SQLite database",

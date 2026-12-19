@@ -91,7 +91,7 @@ function encodedDirAfterMarker(filePath: string, marker: string): string {
   const index = parts.lastIndexOf(marker);
   if (index === -1) return "";
   const encoded = parts[index + 1];
-  if (!encoded || encoded.endsWith(".jsonl")) return "";
+  if (!encoded || encoded.endsWith(".jsonl") || encoded.endsWith(".jsonl.zst")) return "";
   return encoded;
 }
 
